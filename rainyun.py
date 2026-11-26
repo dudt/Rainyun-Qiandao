@@ -9,6 +9,14 @@ import hashlib
 import re
 import subprocess
 from datetime import datetime, timedelta
+from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
+timeout = int(os.getenv("TIMEOUT", "15000")) // 1000
+debug = os.getenv("DEBUG", "false").lower() == "true"
+linux = os.getenv("LINUX_MODE", "true").lower() == "true" or os.path.exists("/.dockerenv")
+user = os.getenv("RAINYUN_USER", "username").split("|")[0]
+pwd = os.getenv("RAINYUN_PASS", "password").split("|")[0]
 
 selenium_modules = None
 
@@ -23,7 +31,12 @@ def import_selenium_modules():
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support import expected_conditions as EC
         from selenium.webdriver.support.wait import WebDriverWait
-        from selenium.common import TimeoutException
+        from selenium.common.exceptions import (
+            ElementClickInterceptedException,
+            NoSuchElementException,
+            StaleElementReferenceException,
+            TimeoutException,
+        )
         
         selenium_modules = {
             'webdriver': webdriver,
@@ -34,7 +47,10 @@ def import_selenium_modules():
             'By': By,
             'EC': EC,
             'WebDriverWait': WebDriverWait,
-            'TimeoutException': TimeoutException
+            'TimeoutException': TimeoutException,
+            'NoSuchElementException': NoSuchElementException,
+            'ElementClickInterceptedException': ElementClickInterceptedException,
+            'StaleElementReferenceException': StaleElementReferenceException,
         }
     return selenium_modules
 
@@ -53,7 +69,8 @@ def unload_selenium_modules():
             'selenium.webdriver.support',
             'selenium.webdriver.support.expected_conditions',
             'selenium.webdriver.support.wait',
-            'selenium.common'
+            'selenium.common',
+            'selenium.common.exceptions'
         ]
         
         for module in modules_to_remove:
@@ -224,6 +241,23 @@ def generate_fingerprint_script(account_id: str):
     """
     return fingerprint_script
 
+def resolve_chromedriver_path():
+    import shutil
+
+    env_path = os.getenv("CHROMEDRIVER_PATH", "").strip()
+    if env_path:
+        if os.path.isfile(env_path):
+            return env_path
+        resolved = shutil.which(env_path)
+        if resolved:
+            return resolved
+
+    docker_path = "/usr/bin/chromedriver"
+    if os.path.exists(docker_path):
+        return docker_path
+
+    return None
+
 def init_selenium(account_id: str, proxy: str = None):
     modules = import_selenium_modules()
     webdriver = modules['webdriver']
@@ -252,19 +286,38 @@ def init_selenium(account_id: str, proxy: str = None):
     if linux:
         ops.add_argument("--headless")
         ops.add_argument("--disable-gpu")
-        chromedriver_path = "/usr/bin/chromedriver"
-        
-        if os.path.exists(chromedriver_path):
-            logger.info(f"使用 Docker 镜像的 ChromeDriver: {chromedriver_path}")
-            service = Service(chromedriver_path)
-        else:
-            logger.info("使用 Selenium Manager 自动管理 ChromeDriver")
-            service = Service()
-        
-        return webdriver.Chrome(service=service, options=ops)
+
+    chromedriver_path = resolve_chromedriver_path()
+    if chromedriver_path:
+        logger.info(f"使用 ChromeDriver: {chromedriver_path}")
+        service = Service(chromedriver_path)
     else:
+        logger.info("使用 Selenium Manager 自动管理 ChromeDriver")
         service = Service()
-        return webdriver.Chrome(service=service, options=ops)
+
+    return webdriver.Chrome(service=service, options=ops)
+
+MODAL_CONFIRM_LOCATORS = (
+    ("xpath", "//footer[contains(@id,'modal') and contains(@id,'footer')]//button[contains(normalize-space(.), '确认')]"),
+    ("xpath", "//button[contains(normalize-space(.), '确认') and contains(@class,'btn')]"),
+)
+
+
+def _find_visible_tcaptcha_iframe(driver):
+    modules = import_selenium_modules()
+    By = modules['By']
+    try:
+        iframes = driver.find_elements(By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")
+    except Exception:
+        return None
+    for fr in iframes:
+        try:
+            if fr.is_displayed() and fr.size.get("width", 0) > 0 and fr.size.get("height", 0) > 0:
+                return fr
+        except Exception:
+            continue
+    return None
+
 
 def dismiss_modal_confirm(driver, timeout):
     modules = import_selenium_modules()
@@ -277,7 +330,7 @@ def dismiss_modal_confirm(driver, timeout):
     try:
         confirm = wait.until(
             EC.element_to_be_clickable(
-                (By.XPATH, "//footer[contains(@id,'modal') and contains(@id,'footer')]//button[contains(normalize-space(.), '确认')]")
+                (By.XPATH, MODAL_CONFIRM_LOCATORS[0][1])
             )
         )
         try:
@@ -293,7 +346,7 @@ def dismiss_modal_confirm(driver, timeout):
         return False
     except Exception:
         try:
-            confirm = driver.find_element(By.XPATH, "//button[contains(normalize-space(.), '确认') and contains(@class,'btn')]")
+            confirm = driver.find_element(By.XPATH, MODAL_CONFIRM_LOCATORS[1][1])
             driver.execute_script("arguments[0].click();", confirm)
             logger.info("已关闭弹窗：确认")
             time.sleep(0.5)
@@ -302,35 +355,24 @@ def dismiss_modal_confirm(driver, timeout):
             return False
 
 def wait_captcha_or_modal(driver, timeout):
-    modules = import_selenium_modules()
-    WebDriverWait = modules['WebDriverWait']
-    EC = modules['EC']
-    By = modules['By']
-    TimeoutException = modules['TimeoutException']
-
-    def find_visible_tcaptcha_iframe():
-        try:
-            iframes = driver.find_elements(By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")
-        except Exception:
-            return None
-        for fr in iframes:
+    def try_dismiss_visible_modal():
+        btn = _find_visible_element(driver, MODAL_CONFIRM_LOCATORS)
+        if btn is not None and btn.is_enabled():
             try:
-                if fr.is_displayed() and fr.size.get("width", 0) > 0 and fr.size.get("height", 0) > 0:
-                    return fr
+                driver.execute_script("arguments[0].click();", btn)
+                logger.info("已关闭弹窗：确认")
+                time.sleep(0.5)
+                return True
             except Exception:
-                continue
-        return None
+                return False
+        return False
 
     end_time = time.time() + min(timeout, 8)
     while time.time() < end_time:
-        if dismiss_modal_confirm(driver, timeout):
+        if _find_visible_tcaptcha_iframe(driver):
+            return "captcha"
+        if try_dismiss_visible_modal():
             return "modal"
-        try:
-            iframe = find_visible_tcaptcha_iframe()
-            if iframe:
-                return "captcha"
-        except Exception:
-            pass
         time.sleep(0.3)
     return "none"
 
@@ -380,7 +422,7 @@ def load_cookies(driver, account_id):
         logger.warning(f"加载 Cookie 失败: {e}")
         return False
 
-def process_captcha(driver, wait):
+def process_captcha(driver, wait, max_retries=10, _attempt=0):
     from selenium.webdriver.common.by import By
     from selenium.webdriver.support import expected_conditions as EC
     from selenium.webdriver.support.wait import WebDriverWait
@@ -431,12 +473,15 @@ def process_captcha(driver, wait):
             logger.error("验证码未通过，正在重试")
     else:
         logger.error("验证码识别失败，正在重试")
+
+    if _attempt >= max_retries:
+        raise RuntimeError(f"验证码连续 {max_retries + 1} 次尝试仍未通过")
     
-    reload = driver.find_element(By.XPATH, '//*[@id="reload"]')
+    reload = wait.until(EC.element_to_be_clickable((By.XPATH, '//*[@id="reload"]')))
     time.sleep(5)
     reload.click()
     time.sleep(5)
-    process_captcha(driver, wait)
+    process_captcha(driver, wait, max_retries=max_retries, _attempt=_attempt + 1)
 
 def download_captcha_img(driver, wait):
     from selenium.webdriver.common.by import By
@@ -492,10 +537,319 @@ def get_url_from_style(style):
     import re
     return re.search(r'url\(["\']?(.*?)["\']?\)', style).group(1)
 
+DAILY_TASK_LOCATORS = (
+    ("css", "button.daily-check-in-task"),
+    ("xpath", "//button[contains(@class,'daily-check-in-task') or (.//span[contains(., '每日签到')] and @aria-haspopup='dialog')]"),
+)
+
+LOGIN_BUTTON_LOCATORS = (
+    ("css", "form.auth-login-form button[type='submit']"),
+    ("xpath", "//form//button[@type='submit' and (contains(normalize-space(.), '登 录') or contains(normalize-space(.), '登录'))]"),
+    ("xpath", '//*[@id="app"]/div[1]/div[1]/div/div[2]/fade/div/div/span/form/button'),
+)
+
+POINTS_LOCATORS = (
+    ("xpath", "//h3[.//a[contains(@href, 'withdraw')] or .//small[contains(., '提现')]]"),
+    ("xpath", "//p[contains(@class,'card-text')]//h3[contains(., '分')]"),
+    ("xpath", '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3'),
+)
+
+REWARD_BUTTON_LOCATORS = {
+    "point": (
+        ("xpath", "//div[contains(@class,'daily-check-in__rewards')]//button[contains(@class,'daily-check-in__reward')][.//span[contains(@class,'daily-check-in__icon--point')] or contains(., '500 积分') or contains(., '积分')]"),
+        ("css", ".daily-check-in__rewards .daily-check-in__reward"),
+    ),
+    "ticket": (
+        ("xpath", "//div[contains(@class,'daily-check-in__rewards')]//button[contains(@class,'daily-check-in__reward')][.//span[contains(@class,'daily-check-in__icon--ticket')] or contains(., '抽奖券')]"),
+    ),
+}
+
+
+def _to_selenium_by(kind: str):
+    modules = import_selenium_modules()
+    By = modules['By']
+    return By.CSS_SELECTOR if kind == "css" else By.XPATH
+
+
+def _find_visible_element(driver, locators):
+    for kind, selector in locators:
+        by = _to_selenium_by(kind)
+        try:
+            elements = driver.find_elements(by, selector)
+        except Exception:
+            continue
+        for el in elements:
+            try:
+                if el.is_displayed():
+                    return el
+            except Exception:
+                continue
+    return None
+
+
+def _find_any_element(driver, locators):
+    for kind, selector in locators:
+        by = _to_selenium_by(kind)
+        try:
+            elements = driver.find_elements(by, selector)
+        except Exception:
+            continue
+        if elements:
+            return elements[0]
+    return None
+
+
+def _wait_first_visible(driver, timeout, locators):
+    modules = import_selenium_modules()
+    WebDriverWait = modules['WebDriverWait']
+    return WebDriverWait(driver, timeout).until(lambda d: _find_visible_element(d, locators))
+
+
+def _click_safely(driver, element, modal_timeout=1):
+    modules = import_selenium_modules()
+    ElementClickInterceptedException = modules['ElementClickInterceptedException']
+
+    try:
+        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
+    except Exception:
+        pass
+
+    try:
+        element.click()
+        return
+    except ElementClickInterceptedException:
+        dismiss_modal_confirm(driver, modal_timeout)
+        try:
+            element.click()
+            return
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+    driver.execute_script("arguments[0].click();", element)
+
+
+def _is_login_url(url: str) -> bool:
+    if not url:
+        return False
+    return "/auth/login" in (urlparse(url).path or "")
+
+
+def _is_logged_in_url(url: str) -> bool:
+    if not url:
+        return False
+    path = urlparse(url).path or ""
+    return "/auth/login" not in path and ("/dashboard" in path or "/account" in path)
+
+
+def _is_earn_url(url: str) -> bool:
+    if not url:
+        return False
+    return "/account/reward/earn" in (urlparse(url).path or "")
+
+
+def wait_for_earn_or_login(driver, timeout, has_cookies=False):
+    modules = import_selenium_modules()
+    By = modules['By']
+
+    end_time = time.time() + max(timeout, 10)
+    login_seen_at = None
+    grace_seconds = min(4.0, max(2.0, timeout / 3.0))
+
+    while time.time() < end_time:
+        current_url = driver.current_url or ""
+        if not _is_login_url(current_url):
+            if _find_visible_element(driver, DAILY_TASK_LOCATORS):
+                return "earn"
+            login_seen_at = None
+        else:
+            login_fields = []
+            try:
+                login_fields = driver.find_elements(By.NAME, "login-field")
+            except Exception:
+                pass
+            if any(el.is_displayed() for el in login_fields):
+                if not has_cookies:
+                    return "login"
+                if login_seen_at is None:
+                    login_seen_at = time.time()
+                elif time.time() - login_seen_at >= grace_seconds:
+                    return "login"
+        time.sleep(0.3)
+
+    return "login" if _is_login_url(driver.current_url or "") else "earn"
+
+
+def _is_checkin_completed(driver):
+    modules = import_selenium_modules()
+    By = modules['By']
+
+    try:
+        titles = driver.find_elements(By.CSS_SELECTOR, ".daily-check-in__title")
+        for title in titles:
+            if title.is_displayed() and "今日已签到" in (title.text or ""):
+                return True
+    except Exception:
+        pass
+
+    daily_btn = _find_any_element(driver, DAILY_TASK_LOCATORS)
+    if daily_btn is not None:
+        try:
+            text = " ".join((daily_btn.get_attribute("textContent") or "").split())
+            if "已完成" in text:
+                return True
+        except Exception:
+            pass
+
+    return False
+
+
+def _close_checkin_modal(driver):
+    modules = import_selenium_modules()
+    By = modules['By']
+
+    for selector in (".daily-check-in-modal button.close", ".daily-check-in-modal .close"):
+        try:
+            buttons = driver.find_elements(By.CSS_SELECTOR, selector)
+            for btn in buttons:
+                if btn.is_displayed() and btn.is_enabled():
+                    _click_safely(driver, btn)
+                    time.sleep(0.3)
+                    return
+        except Exception:
+            continue
+
+
+def extract_current_points(driver, timeout=5, required=True):
+    modules = import_selenium_modules()
+    WebDriverWait = modules['WebDriverWait']
+    TimeoutException = modules['TimeoutException']
+
+    el = None
+    if timeout and timeout > 0:
+        try:
+            el = WebDriverWait(driver, timeout).until(lambda d: _find_any_element(d, POINTS_LOCATORS))
+        except TimeoutException:
+            if required:
+                raise
+            return None
+    else:
+        el = _find_any_element(driver, POINTS_LOCATORS)
+        if el is None and required:
+            raise ValueError("未找到积分显示元素")
+
+    if el is None:
+        return None
+
+    points_raw = el.get_attribute("textContent") or el.text or ""
+    digits = "".join(re.findall(r'\d+', points_raw))
+    if not digits:
+        if required:
+            raise ValueError(f"无法解析积分数值: {points_raw!r}")
+        return None
+    return int(digits)
+
+
+def perform_daily_checkin(driver, wait, timeout, logger_adapter, reward_choice=None):
+    modules = import_selenium_modules()
+    By = modules['By']
+    WebDriverWait = modules['WebDriverWait']
+    TimeoutException = modules['TimeoutException']
+
+    raw_reward = (reward_choice or os.getenv("CHECKIN_REWARD", "point")).strip().lower()
+    reward_key = "ticket" if raw_reward in ("ticket", "抽奖券") else "point"
+    reward_label = "抽奖券 × 1" if reward_key == "ticket" else "500 积分"
+
+    daily_btn = _wait_first_visible(driver, timeout, DAILY_TASK_LOCATORS)
+    btn_text = " ".join((daily_btn.text or "").split())
+    logger_adapter.info(f"签到按钮文字: [{btn_text}]")
+
+    if "已完成" in btn_text:
+        logger_adapter.info(f"今日已签到（按钮显示: {btn_text}）")
+        return "already_done"
+
+    points_before = extract_current_points(driver, timeout=1, required=False)
+
+    logger_adapter.info("点击每日签到卡片，打开奖励选择弹窗")
+    _click_safely(driver, daily_btn)
+
+    wait.until(lambda d: any(el.is_displayed() for el in d.find_elements(By.CSS_SELECTOR, ".daily-check-in")))
+
+    def _modal_ready(d):
+        if _is_checkin_completed(d):
+            return "done"
+        reward_btn = _find_visible_element(d, REWARD_BUTTON_LOCATORS[reward_key])
+        if reward_btn is not None and reward_btn.is_enabled():
+            return reward_btn
+        return False
+
+    modal_state = WebDriverWait(driver, timeout).until(_modal_ready)
+    if modal_state == "done":
+        logger_adapter.info("今日已签到（弹窗显示已完成）")
+        _close_checkin_modal(driver)
+        return "already_done"
+
+    logger_adapter.info(f"选择每日签到奖励: {reward_label}")
+    _click_safely(driver, modal_state)
+
+    state = wait_captcha_or_modal(driver, timeout)
+    if state == "captcha" and not _is_checkin_completed(driver):
+        logger_adapter.info("处理验证码")
+        try:
+            captcha_iframe = WebDriverWait(driver, min(timeout, 5)).until(_find_visible_tcaptcha_iframe)
+            driver.switch_to.frame(captcha_iframe)
+            process_captcha(driver, wait)
+        except TimeoutException:
+            if not _is_checkin_completed(driver):
+                raise
+            logger_adapter.info("验证码已自动通过")
+        finally:
+            driver.switch_to.default_content()
+    elif state == "captcha":
+        logger_adapter.info("验证码已自动通过")
+    else:
+        logger_adapter.info("未触发验证码")
+
+    try:
+        WebDriverWait(driver, timeout).until(_is_checkin_completed)
+    except TimeoutException:
+        status_hint = ""
+        try:
+            title_el = _find_any_element(driver, (("css", ".daily-check-in__title"),))
+            status_el = _find_any_element(driver, (("css", ".daily-check-in__status"),))
+            status_hint = " ".join(
+                part.strip()
+                for part in (
+                    title_el.text if title_el else "",
+                    status_el.text if status_el else "",
+                )
+                if part and part.strip()
+            )
+        except Exception:
+            pass
+        raise RuntimeError(f"每日签到提交后未检测到完成状态（{status_hint or '超时'}）")
+
+    logger_adapter.info(f"每日签到成功，已领取 {reward_label}")
+
+    if reward_key == "point" and points_before is not None:
+        def _points_updated(d):
+            pts = extract_current_points(d, timeout=0, required=False)
+            return pts is not None and pts != points_before
+
+        try:
+            WebDriverWait(driver, 3).until(_points_updated)
+        except TimeoutException:
+            pass
+    else:
+        time.sleep(1)
+
+    _close_checkin_modal(driver)
+    return "claimed"
+
+
 def run_checkin(account_user=None, account_pwd=None):
     modules = import_selenium_modules()
-    webdriver = modules['webdriver']
-    ActionChains = modules['ActionChains']
     By = modules['By']
     EC = modules['EC']
     WebDriverWait = modules['WebDriverWait']
@@ -530,22 +884,21 @@ def run_checkin(account_user=None, account_pwd=None):
         
         wait = WebDriverWait(driver, timeout)
         
-        load_cookies(driver, current_user)
+        has_cookies = load_cookies(driver, current_user)
         logger_adapter.info("正在跳转积分页...")
         driver.get("https://app.rainyun.com/account/reward/earn")
-        time.sleep(3)
+        page_state = wait_for_earn_or_login(driver, timeout, has_cookies=has_cookies)
         
-        if "/auth/login" in driver.current_url:
+        if page_state == "login" or _is_login_url(driver.current_url or ""):
             logger_adapter.info("Cookie 已失效，使用账号密码登录")
             
             try:
                 username = wait.until(EC.visibility_of_element_located((By.NAME, 'login-field')))
                 password = wait.until(EC.visibility_of_element_located((By.NAME, 'login-password')))
-                login_button = wait.until(EC.visibility_of_element_located((By.XPATH,
-                    '//*[@id="app"]/div[1]/div[1]/div/div[2]/fade/div/div/span/form/button')))
+                login_button = _wait_first_visible(driver, timeout, LOGIN_BUTTON_LOCATORS)
                 username.send_keys(current_user)
                 password.send_keys(current_pwd)
-                login_button.click()
+                _click_safely(driver, login_button)
             except TimeoutException:
                 logger_adapter.error("页面加载超时")
                 return {
@@ -555,22 +908,36 @@ def run_checkin(account_user=None, account_pwd=None):
                 }
             
             try:
-                login_captcha = wait.until(EC.visibility_of_element_located((By.ID, 'tcaptcha_iframe_dy')))
-                logger_adapter.warning("触发验证码！")
-                driver.switch_to.frame("tcaptcha_iframe_dy")
-                process_captcha(driver, wait)
+                login_event = WebDriverWait(driver, timeout).until(
+                    lambda d: _find_visible_tcaptcha_iframe(d)
+                    or ("redirected" if _is_logged_in_url(d.current_url or "") else False)
+                )
+                if login_event != "redirected":
+                    logger_adapter.warning("触发验证码！")
+                    try:
+                        driver.switch_to.frame(login_event)
+                        process_captcha(driver, wait)
+                    finally:
+                        driver.switch_to.default_content()
+                else:
+                    logger_adapter.info("未触发验证码")
             except TimeoutException:
                 logger_adapter.info("未触发验证码")
             
-            time.sleep(5)
-            driver.switch_to.default_content()
-            dismiss_modal_confirm(driver, timeout)
+            try:
+                WebDriverWait(driver, timeout).until(
+                    lambda d: _is_logged_in_url(d.current_url or "")
+                )
+            except TimeoutException:
+                pass
+            dismiss_modal_confirm(driver, min(timeout, 3))
             
-            if "/dashboard" in driver.current_url or "/account" in driver.current_url:
+            if _is_logged_in_url(driver.current_url or ""):
                 logger_adapter.info("登录成功！")
                 save_cookies(driver, current_user)
-                driver.get("https://app.rainyun.com/account/reward/earn")
-                time.sleep(2)
+                if not _is_earn_url(driver.current_url or ""):
+                    driver.get("https://app.rainyun.com/account/reward/earn")
+                    wait_for_earn_or_login(driver, timeout, has_cookies=True)
             else:
                 logger_adapter.error(f"登录失败，当前页面: {driver.current_url}")
                 return {
@@ -581,40 +948,13 @@ def run_checkin(account_user=None, account_pwd=None):
         else:
             logger_adapter.info("Cookie 有效，免密登录成功！")
         
-        if "/account/reward/earn" not in driver.current_url:
+        if not _is_earn_url(driver.current_url or ""):
             driver.get("https://app.rainyun.com/account/reward/earn")
+            wait_for_earn_or_login(driver, timeout, has_cookies=True)
 
-        driver.implicitly_wait(5)
-        time.sleep(1)
-        dismiss_modal_confirm(driver, timeout)
-        dismiss_modal_confirm(driver, timeout)
-        
-        earn = driver.find_element(By.XPATH,
-                                   '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[2]/div/div/div/div[1]/div/div[1]/div/div[1]/div/span[2]/a')
-        btn_text = earn.text.strip()
-        logger_adapter.info(f"签到按钮文字: [{btn_text}]")
-        
-        if btn_text == "领取奖励":
-            logger_adapter.info("点击领取奖励")
-            earn.click()
-            state = wait_captcha_or_modal(driver, timeout)
-            if state == "captcha":
-                logger_adapter.info("处理验证码")
-                try:
-                    captcha_iframe = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")))
-                    driver.switch_to.frame(captcha_iframe)
-                    process_captcha(driver, wait)
-                finally:
-                    driver.switch_to.default_content()
-                driver.implicitly_wait(5)
-            else:
-                logger_adapter.info("未触发验证码")
-        else:
-            logger_adapter.info(f"今日已签到（按钮显示: {btn_text}）")
+        perform_daily_checkin(driver, wait, timeout, logger_adapter)
 
-        points_raw = driver.find_element(By.XPATH,
-                                         '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3').get_attribute("textContent")
-        current_points = int(''.join(re.findall(r'\d+', points_raw)))
+        current_points = extract_current_points(driver, timeout=timeout, required=True)
         logger_adapter.info(f"当前剩余积分: {current_points} | 约为 {current_points / 2000:.2f} 元")
         logger_adapter.info("签到任务执行成功！")
         return {
