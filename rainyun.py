@@ -263,29 +263,46 @@ def init_selenium(account_id: str, proxy: str = None):
     webdriver = modules['webdriver']
     Options = modules['Options']
     Service = modules['Service']
-    
+
     ops = Options()
+    clean_browser = os.getenv("CLEAN_BROWSER", "true").lower() != "false"
+
+    if clean_browser:
+        # Cap 会检测 Selenium/CDP/stealth 篡改：干净模式保留真实浏览器特征，
+        # 关闭 automation 标志，不注入 stealth，也不做 canvas/WebGL 指纹伪造。
+        ops.add_argument("--disable-blink-features=AutomationControlled")
+        ops.add_experimental_option("excludeSwitches", ["enable-automation"])
+        ops.add_experimental_option("useAutomationExtension", False)
+
     ops.add_argument("--no-sandbox")
     ops.add_argument("--disable-dev-shm-usage")
-    ops.add_argument("--disable-extensions")
-    ops.add_argument("--disable-plugins")
-    
+    if not clean_browser:
+        ops.add_argument("--disable-extensions")
+        ops.add_argument("--disable-plugins")
+
     if proxy:
         ops.add_argument(f"--proxy-server=http://{proxy}")
         logger.info(f"浏览器已配置代理: {proxy}")
-    
-    user_agent = get_random_user_agent(account_id)
-    ops.add_argument(f"--user-agent={user_agent}")
-    logger.info(f"使用 User-Agent: {user_agent[:50]}...")
-    
+
+    if clean_browser:
+        # 使用 Chrome 原生 UA；Cap 对伪造 UA 的权重很高
+        logger.info("使用 Chrome 原生 User-Agent（CLEAN_BROWSER=true）")
+    else:
+        user_agent = get_random_user_agent(account_id)
+        ops.add_argument(f"--user-agent={user_agent}")
+        logger.info(f"使用 User-Agent: {user_agent[:50]}...")
+
     if debug:
         ops.add_experimental_option("detach", True)
-    
-    ops.add_argument("--window-size=1920,1080")
-    
+
+    ops.add_argument("--window-size=1280,900" if clean_browser else "--window-size=1920,1080")
+
     if linux:
-        ops.add_argument("--headless")
-        ops.add_argument("--disable-gpu")
+        if not clean_browser:
+            ops.add_argument("--headless")
+            ops.add_argument("--disable-gpu")
+        elif not os.environ.get("DISPLAY"):
+            logger.warning("CLEAN_BROWSER 在 Linux 下需要 DISPLAY/Xvfb，当前未检测到 DISPLAY")
 
     chromedriver_path = resolve_chromedriver_path()
     if chromedriver_path:
@@ -648,25 +665,26 @@ def _cap_widget_state(driver):
 
 
 def _start_cap_captcha(driver, widget):
-    """触发 Cap 验证：优先调用组件 solve()，必要时点击 Shadow DOM 内的验证按钮。"""
+    """点击 Cap 组件的 Shadow DOM 触发按钮（.captcha-trigger）。
+
+    注意：直接调用 host.solve() 在部分环境会被 Cap 判定为自动化；雨云当前是
+    点击触发模式，必须模拟点击 .captcha-trigger 才会走正常的人机验证流程。
+    """
     script = """
         const host = arguments[0];
-        if (!host) { return false; }
-        try {
-            if (!host.hasAttribute('data-cap-worker-count')) {
-                host.setAttribute('data-cap-worker-count', '4');
-            }
-            if (typeof host.solve === 'function') { host.solve(); return true; }
-            const root = host.shadowRoot;
-            const trigger = root && root.querySelector('.captcha-trigger');
-            if (trigger) { trigger.click(); return true; }
-        } catch (e) { return false; }
-        return false;
+        if (!host) { return 'no-host'; }
+        const root = host.shadowRoot;
+        if (!root) { return 'no-shadow-root'; }
+        const trigger = root.querySelector('.captcha-trigger');
+        if (!trigger) { return 'no-trigger'; }
+        if (trigger.hasAttribute('disabled')) { return 'disabled'; }
+        trigger.click();
+        return 'clicked';
     """
     try:
-        return bool(driver.execute_script(script, widget))
+        return driver.execute_script(script, widget) or "unknown"
     except Exception:
-        return False
+        return "error"
 
 
 def solve_cap_captcha(driver, timeout, logger_adapter=None):
@@ -689,16 +707,19 @@ def solve_cap_captcha(driver, timeout, logger_adapter=None):
         if info.get("token"):
             return "token"
         current_widget = _find_visible_element(d, CAP_WIDGET_LOCATORS)
-        if current_widget is not None and _start_cap_captcha(d, current_widget):
-            return "started"
+        if current_widget is None:
+            return False
+        state = _start_cap_captcha(d, current_widget)
+        if state == "clicked":
+            return "clicked"
         return False
 
     try:
         started = WebDriverWait(driver, 10).until(_ensure_started)
     except TimeoutException:
         return False
-    if started == "started" and logger_adapter:
-        logger_adapter.info("已触发 Cap 验证，等待浏览器完成工作量证明...")
+    if started == "clicked" and logger_adapter:
+        logger_adapter.info("已点击 Cap 验证按钮，等待浏览器完成工作量证明...")
 
     def _outcome(d):
         info = _cap_widget_state(d)
@@ -1090,14 +1111,46 @@ def run_checkin(account_user=None, account_pwd=None):
         
         logger_adapter.info("初始化 Selenium（账号专属配置）")
         driver = init_selenium(current_user)
-        
-        with open("stealth.min.js", mode="r") as f:
-            js = f.read()
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": js})
-        
-        fingerprint_js = generate_fingerprint_script(current_user)
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": fingerprint_js})
-        logger_adapter.info("已注入浏览器指纹脚本（账号专属指纹）")
+
+        clean_browser = os.getenv("CLEAN_BROWSER", "true").lower() != "false"
+        if clean_browser:
+            # Cap 会把 stealth/指纹脚本当成自动化特征：干净模式不注入它们，
+            # 只清理 ChromeDriver 可能注入的 cdc_ / $cdc_ 全局标记。
+            cleanup_js = """
+            (function () {
+              function clean() {
+                try {
+                  Object.keys(window).forEach(function (k) {
+                    if (k.indexOf('cdc_') === 0 || k.indexOf('$cdc_') === 0) {
+                      try { delete window[k]; } catch (e) {}
+                    }
+                  });
+                } catch (e) {}
+                try {
+                  Object.keys(document).forEach(function (k) {
+                    if (k.indexOf('cdc_') === 0 || k.indexOf('$cdc_') === 0) {
+                      try { delete document[k]; } catch (e) {}
+                    }
+                  });
+                } catch (e) {}
+              }
+              clean();
+              setTimeout(clean, 0);
+              setTimeout(clean, 100);
+              setInterval(clean, 500);
+              document.addEventListener('DOMContentLoaded', clean);
+            })();
+            """
+            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": cleanup_js})
+            logger_adapter.info("干净浏览器模式：跳过 stealth/指纹脚本，仅清理 cdc_ 标记")
+        else:
+            with open("stealth.min.js", mode="r") as f:
+                js = f.read()
+            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": js})
+
+            fingerprint_js = generate_fingerprint_script(current_user)
+            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": fingerprint_js})
+            logger_adapter.info("已注入浏览器指纹脚本（账号专属指纹）")
         
         wait = WebDriverWait(driver, timeout)
         
@@ -1396,7 +1449,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
     logger = logging.getLogger(__name__)
 
-    ver = "2.7 (Cap 人机验证 + Cookie)"
+    ver = "2.8 (Clean Browser + Xvfb)"
     logger.info("------------------------------------------------------------------")
     logger.info(f"雨云自动签到工作流 v{ver}")
     logger.info("------------------------------------------------------------------")

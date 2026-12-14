@@ -364,9 +364,9 @@ class FakeRainyunDriver:
                     state = "verifying"
                 return {"present": True, "token": self.cap_token, "state": state}
             return {"present": False, "token": None, "state": None}
-        if "typeof host.solve" in script:
+        if ".captcha-trigger" in script:
             self.cap_solve_called = True
-            return True
+            return "clicked"
         if "arguments[0].click()" in script and args:
             el = args[0]
             el.clicked += 1

@@ -197,11 +197,10 @@ MAX_RETRIES=1
 |--------|------|--------|------|
 | RAINYUN_USER | 雨云用户名（支持多行，每行一个用户名） | - | ✅ |
 | RAINYUN_PASS | 雨云密码（支持多行，每行一个密码，需与用户名数量匹配） | - | ✅ |
-| HEADLESS | 是否以无头模式运行（true/false） | false | ❌ |
+| CLEAN_BROWSER | 干净浏览器模式：不注入 stealth/指纹脚本，使用 Chrome 原生特征；Cap 验证要求有头运行 | true | ❌ |
 | DEBUG | 是否启用调试模式（true/false） | false | ❌ |
 | MAX_WORKERS | 最大并发线程数 | 2 | ❌ |
 | MAX_RETRIES | 最大重试次数 | 1 | ❌ |
-| GITHUB_ACTIONS | 在 GitHub Actions 环境中自动设置为 true，用于强制无头模式 | false | ❌ |
 | NOTIFY_ONLY_FAILURE | 仅在有失败账号时推送通知（true/false） | false | ❌ |
 
 ### 关键设置
@@ -209,6 +208,7 @@ MAX_RETRIES=1
 - 随机延时设置为 5-20 秒，可在代码中调整
 - 超时时间设置为 15 秒，可在代码中修改
 - 验证码识别使用 ICR 模块，支持旋转分析和模板匹配
+- 2026-12 起签到使用 Cap 人机验证：必须使用有头浏览器（GitHub Actions 已通过 `xvfb-run` 提供虚拟显示），并保持 `CLEAN_BROWSER=true`
 
 ## Cookie 缓存功能
 
@@ -300,6 +300,14 @@ pip install -r requirements.txt
 - Cookie 缓存
 
 ## 版本历史
+
+### v2.8 (2026-12-14)
+
+- 🐛 修复 Cap 人机验证在 Selenium 中无法通过的问题
+- ✨ 新增 `CLEAN_BROWSER` 干净浏览器模式（默认开启）：不注入 stealth/指纹脚本，关闭 automation 标志并清理 cdc_ 标记
+- ✨ GitHub Actions 使用 `xvfb-run` 以有头模式运行 Chrome（Cap 会检测无头浏览器）
+- ✨ Cap 触发改为点击 Shadow DOM 内的 `.captcha-trigger`，不再直接调用 `host.solve()`
+- ✅ 保留 `CLEAN_BROWSER=false` 时原有的 stealth/指纹回退逻辑
 
 ### v2.7 (2026-12-14)
 
