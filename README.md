@@ -21,6 +21,7 @@ Rainyun-Qiandao-V2 是一个基于 Selenium 和 ICR（Image Captcha Recognition�
 ### 核心功能
 - ✅ 自动完成雨云账户登录
 - ✅ 使用 ICR 模块进行验证码自动识别（旋转分析+模板匹配）
+- ✅ 支持新版每日签到弹窗与 Cap 人机验证（Shadow DOM Web Component）自动完成
 - ✅ 支持自定义随机延时（5-20秒），避免被系统识别为自动化脚本
 - ✅ 支持在本地环境和 GitHub Actions 中运行
 - ✅ 集成 webdriver-manager 自动匹配 ChromeDriver
@@ -299,6 +300,20 @@ pip install -r requirements.txt
 - Cookie 缓存
 
 ## 版本历史
+
+### v2.7 (2026-12-14)
+
+- 🐛 适配雨云签到提交接口启用的 Cap 人机验证（cap.rainyun.cn）
+- ✨ 自动识别 `.cap-captcha-dialog` / `cap-widget`，调用组件 `solve()` 完成 PoW 验证
+- 🐛 修复签到成功后因父组件状态未刷新而误判超时的问题（识别“已领取 …，明天再来”状态）
+- 🔍 签到超时时输出 URL、Cap 弹窗状态与页面文本，便于快速定位
+- ✅ 新增 Cap 验证流程与状态识别的单元测试
+
+### v2.6 (2026-11-26)
+
+- ✨ 适配雨云新版每日签到弹窗（每日签到卡片 + 奖励选择）
+- ✨ 新增 500 积分 / 抽奖券奖励选择（`CHECKIN_REWARD`）
+- 🐛 修复签到按钮定位与提交后完成状态检测
 
 ### v2.5 (2026-02-23)
 

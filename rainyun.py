@@ -355,26 +355,32 @@ def dismiss_modal_confirm(driver, timeout):
             return False
 
 def wait_captcha_or_modal(driver, timeout):
-    def try_dismiss_visible_modal():
-        btn = _find_visible_element(driver, MODAL_CONFIRM_LOCATORS)
+    modules = import_selenium_modules()
+    WebDriverWait = modules['WebDriverWait']
+    TimeoutException = modules['TimeoutException']
+
+    def _detect(d):
+        if _is_checkin_completed(d):
+            return "done"
+        if _find_visible_element(d, CAP_CAPTCHA_DIALOG_LOCATORS):
+            return "cap"
+        if _find_visible_tcaptcha_iframe(d):
+            return "captcha"
+        btn = _find_visible_element(d, MODAL_CONFIRM_LOCATORS)
         if btn is not None and btn.is_enabled():
             try:
                 driver.execute_script("arguments[0].click();", btn)
                 logger.info("已关闭弹窗：确认")
                 time.sleep(0.5)
-                return True
+                return "modal"
             except Exception:
                 return False
         return False
 
-    end_time = time.time() + min(timeout, 8)
-    while time.time() < end_time:
-        if _find_visible_tcaptcha_iframe(driver):
-            return "captcha"
-        if try_dismiss_visible_modal():
-            return "modal"
-        time.sleep(0.3)
-    return "none"
+    try:
+        return WebDriverWait(driver, min(max(timeout, 10), 20)).until(_detect)
+    except TimeoutException:
+        return "none"
 
 def save_cookies(driver, account_id):
     if not account_id:
@@ -564,6 +570,19 @@ REWARD_BUTTON_LOCATORS = {
     ),
 }
 
+# 2026-12 起雨云把提交任务的人机验证从腾讯 tcaptcha 换成了 Cap（cap.rainyun.cn）。
+# Cap 是一个 Web Component（cap-widget），内部使用 Shadow DOM + Web Worker 做 PoW，
+# 不再是 iframe，所以旧的 tcaptcha 检测逻辑完全看不到它。
+CAP_CAPTCHA_DIALOG_LOCATORS = (
+    ("css", ".cap-captcha-dialog"),
+    ("css", "body .modal-dialog.cap-captcha-dialog"),
+)
+
+CAP_WIDGET_LOCATORS = (
+    ("css", ".cap-captcha-dialog cap-widget"),
+    ("css", "cap-widget"),
+)
+
 
 def _to_selenium_by(kind: str):
     modules = import_selenium_modules()
@@ -603,6 +622,111 @@ def _wait_first_visible(driver, timeout, locators):
     modules = import_selenium_modules()
     WebDriverWait = modules['WebDriverWait']
     return WebDriverWait(driver, timeout).until(lambda d: _find_visible_element(d, locators))
+
+
+def _cap_widget_state(driver):
+    """读取 Cap 组件状态：是否存在、是否已拿到 token、内部状态机当前状态。"""
+    script = """
+        const dialog = document.querySelector('.cap-captcha-dialog');
+        const host = (dialog && dialog.querySelector('cap-widget')) || document.querySelector('cap-widget');
+        if (!host) { return {present: false, token: null, state: null}; }
+        let state = null;
+        try {
+            const root = host.shadowRoot;
+            const box = root && root.querySelector('.captcha');
+            state = box ? box.getAttribute('data-state') : null;
+        } catch (e) {}
+        return {present: true, token: host.token || null, state: state};
+    """
+    try:
+        result = driver.execute_script(script)
+    except Exception:
+        return {"present": False, "token": None, "state": None}
+    if not isinstance(result, dict):
+        return {"present": False, "token": None, "state": None}
+    return result
+
+
+def _start_cap_captcha(driver, widget):
+    """触发 Cap 验证：优先调用组件 solve()，必要时点击 Shadow DOM 内的验证按钮。"""
+    script = """
+        const host = arguments[0];
+        if (!host) { return false; }
+        try {
+            if (!host.hasAttribute('data-cap-worker-count')) {
+                host.setAttribute('data-cap-worker-count', '4');
+            }
+            if (typeof host.solve === 'function') { host.solve(); return true; }
+            const root = host.shadowRoot;
+            const trigger = root && root.querySelector('.captcha-trigger');
+            if (trigger) { trigger.click(); return true; }
+        } catch (e) { return false; }
+        return false;
+    """
+    try:
+        return bool(driver.execute_script(script, widget))
+    except Exception:
+        return False
+
+
+def solve_cap_captcha(driver, timeout, logger_adapter=None):
+    """等待并完成 Cap 人机验证，成功后返回 True。"""
+    modules = import_selenium_modules()
+    WebDriverWait = modules['WebDriverWait']
+    TimeoutException = modules['TimeoutException']
+
+    widget = _find_visible_element(driver, CAP_WIDGET_LOCATORS)
+    if widget is None:
+        try:
+            widget = _wait_first_visible(driver, min(max(timeout, 5), 15), CAP_WIDGET_LOCATORS)
+        except TimeoutException:
+            return False
+    if widget is None:
+        return False
+
+    def _ensure_started(d):
+        info = _cap_widget_state(d)
+        if info.get("token"):
+            return "token"
+        current_widget = _find_visible_element(d, CAP_WIDGET_LOCATORS)
+        if current_widget is not None and _start_cap_captcha(d, current_widget):
+            return "started"
+        return False
+
+    try:
+        started = WebDriverWait(driver, 10).until(_ensure_started)
+    except TimeoutException:
+        return False
+    if started == "started" and logger_adapter:
+        logger_adapter.info("已触发 Cap 验证，等待浏览器完成工作量证明...")
+
+    def _outcome(d):
+        info = _cap_widget_state(d)
+        if not info:
+            return False
+        if info.get("token"):
+            return "token"
+        if info.get("state") == "error":
+            return "error"
+        return False
+
+    try:
+        outcome = WebDriverWait(driver, max(timeout * 2, 45)).until(_outcome)
+    except TimeoutException:
+        return False
+    if outcome == "error":
+        if logger_adapter:
+            logger_adapter.warning("Cap 验证组件返回错误（可能被识别为自动化浏览器）")
+        return False
+
+    # 拿到 token 后弹窗会在 800ms 左右关闭，随后前端自动带 cap_token 重试提交
+    try:
+        WebDriverWait(driver, 5).until(
+            lambda d: _find_visible_element(d, CAP_CAPTCHA_DIALOG_LOCATORS) is None
+        )
+    except TimeoutException:
+        pass
+    return True
 
 
 def _click_safely(driver, element, modal_timeout=1):
@@ -693,6 +817,18 @@ def _is_checkin_completed(driver):
     except Exception:
         pass
 
+    # 提交成功但父组件状态还没刷新时，弹窗内部会立刻显示“已领取 xxx，明天再来”
+    try:
+        statuses = driver.find_elements(By.CSS_SELECTOR, ".daily-check-in__status")
+        for status_el in statuses:
+            if not status_el.is_displayed():
+                continue
+            text = " ".join((status_el.text or status_el.get_attribute("textContent") or "").split())
+            if "已领取" in text or "明天再来" in text:
+                return True
+    except Exception:
+        pass
+
     daily_btn = _find_any_element(driver, DAILY_TASK_LOCATORS)
     if daily_btn is not None:
         try:
@@ -703,6 +839,56 @@ def _is_checkin_completed(driver):
             pass
 
     return False
+
+
+def _collect_checkin_diagnostics(driver):
+    """签到超时时收集现场信息，方便定位是验证码未过还是接口报错。"""
+    parts = []
+    try:
+        parts.append(f"url={driver.current_url}")
+    except Exception:
+        pass
+
+    try:
+        cap_present = _find_visible_element(driver, CAP_CAPTCHA_DIALOG_LOCATORS) is not None
+        parts.append(f"cap_dialog={cap_present}")
+    except Exception:
+        pass
+
+    try:
+        text = driver.execute_script(
+            "const el = document.querySelector('.daily-check-in') || document.body;"
+            "return el ? (el.innerText || '').replace(/\\s+/g, ' ').slice(0, 300) : '';"
+        )
+        if text:
+            parts.append(f"text={text}")
+    except Exception:
+        pass
+
+    try:
+        modules = import_selenium_modules()
+        By = modules['By']
+        toasts = driver.find_elements(
+            By.CSS_SELECTOR, ".Vue-Toastification__toast, .Vue-Toastification__toast-body, .toast-body"
+        )
+        toast_text = " ".join(
+            " ".join((el.text or "").split()) for el in toasts if el.is_displayed()
+        ).strip()
+        if toast_text:
+            parts.append(f"toast={toast_text[:200]}")
+    except Exception:
+        pass
+
+    if debug:
+        try:
+            os.makedirs("temp", exist_ok=True)
+            screenshot_path = os.path.join("temp", "checkin-failure.png")
+            driver.save_screenshot(screenshot_path)
+            parts.append(f"screenshot={screenshot_path}")
+        except Exception:
+            pass
+
+    return " | ".join(parts)
 
 
 def _close_checkin_modal(driver):
@@ -794,7 +980,14 @@ def perform_daily_checkin(driver, wait, timeout, logger_adapter, reward_choice=N
     _click_safely(driver, modal_state)
 
     state = wait_captcha_or_modal(driver, timeout)
-    if state == "captcha" and not _is_checkin_completed(driver):
+    if state == "done":
+        logger_adapter.info("每日签到已提交成功")
+    elif state == "cap" and not _is_checkin_completed(driver):
+        logger_adapter.info("检测到 Cap 人机验证，正在自动完成...")
+        if not solve_cap_captcha(driver, timeout, logger_adapter):
+            raise RuntimeError("Cap 人机验证未通过（超时）")
+        logger_adapter.info("Cap 人机验证已通过，等待签到结果...")
+    elif state == "captcha" and not _is_checkin_completed(driver):
         logger_adapter.info("处理验证码")
         try:
             captcha_iframe = WebDriverWait(driver, min(timeout, 5)).until(_find_visible_tcaptcha_iframe)
@@ -812,23 +1005,47 @@ def perform_daily_checkin(driver, wait, timeout, logger_adapter, reward_choice=N
         logger_adapter.info("未触发验证码")
 
     try:
-        WebDriverWait(driver, timeout).until(_is_checkin_completed)
+        WebDriverWait(driver, max(timeout, 20)).until(_is_checkin_completed)
     except TimeoutException:
-        status_hint = ""
-        try:
-            title_el = _find_any_element(driver, (("css", ".daily-check-in__title"),))
-            status_el = _find_any_element(driver, (("css", ".daily-check-in__status"),))
-            status_hint = " ".join(
-                part.strip()
-                for part in (
-                    title_el.text if title_el else "",
-                    status_el.text if status_el else "",
+        # 网络较慢时 Cap 弹窗可能在上一轮检测窗口之后才出现，这里补处理一次
+        if _find_visible_element(driver, CAP_CAPTCHA_DIALOG_LOCATORS):
+            logger_adapter.info("等待期间检测到 Cap 人机验证，补处理...")
+            if solve_cap_captcha(driver, timeout, logger_adapter):
+                try:
+                    WebDriverWait(driver, max(timeout, 20)).until(_is_checkin_completed)
+                except TimeoutException:
+                    pass
+
+        # 提交请求若被前端静默丢弃（按钮重新可用），再补点一次奖励按钮
+        if not _is_checkin_completed(driver):
+            retry_btn = _find_visible_element(driver, REWARD_BUTTON_LOCATORS[reward_key])
+            if retry_btn is not None and retry_btn.is_enabled():
+                logger_adapter.info("未检测到签到结果，重试点击奖励按钮...")
+                _click_safely(driver, retry_btn)
+                try:
+                    WebDriverWait(driver, max(timeout, 20)).until(_is_checkin_completed)
+                except TimeoutException:
+                    pass
+
+        if not _is_checkin_completed(driver):
+            status_hint = ""
+            try:
+                title_el = _find_any_element(driver, (("css", ".daily-check-in__title"),))
+                status_el = _find_any_element(driver, (("css", ".daily-check-in__status"),))
+                status_hint = " ".join(
+                    part.strip()
+                    for part in (
+                        title_el.text if title_el else "",
+                        status_el.text if status_el else "",
+                    )
+                    if part and part.strip()
                 )
-                if part and part.strip()
+            except Exception:
+                pass
+            diagnostics = _collect_checkin_diagnostics(driver)
+            raise RuntimeError(
+                f"每日签到提交后未检测到完成状态（{status_hint or '超时'}；{diagnostics}）"
             )
-        except Exception:
-            pass
-        raise RuntimeError(f"每日签到提交后未检测到完成状态（{status_hint or '超时'}）")
 
     logger_adapter.info(f"每日签到成功，已领取 {reward_label}")
 
@@ -910,9 +1127,14 @@ def run_checkin(account_user=None, account_pwd=None):
             try:
                 login_event = WebDriverWait(driver, timeout).until(
                     lambda d: _find_visible_tcaptcha_iframe(d)
+                    or ("cap" if _find_visible_element(d, CAP_CAPTCHA_DIALOG_LOCATORS) else False)
                     or ("redirected" if _is_logged_in_url(d.current_url or "") else False)
                 )
-                if login_event != "redirected":
+                if login_event == "cap":
+                    logger_adapter.warning("触发 Cap 人机验证！")
+                    if not solve_cap_captcha(driver, timeout, logger_adapter):
+                        logger_adapter.warning("Cap 人机验证未自动通过")
+                elif login_event != "redirected":
                     logger_adapter.warning("触发验证码！")
                     try:
                         driver.switch_to.frame(login_event)
@@ -1174,7 +1396,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
     logger = logging.getLogger(__name__)
 
-    ver = "2.6 (ICR + Cookie)"
+    ver = "2.7 (Cap 人机验证 + Cookie)"
     logger.info("------------------------------------------------------------------")
     logger.info(f"雨云自动签到工作流 v{ver}")
     logger.info("------------------------------------------------------------------")

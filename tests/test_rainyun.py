@@ -158,12 +158,13 @@ class FakeSwitchTo:
 
 
 class FakeRainyunDriver:
-    def __init__(self, initial_url="https://app.rainyun.com/account/reward/earn", logged_in=True, already_done=False, points="12,345 分  提现¥", complete_on_claim=True):
+    def __init__(self, initial_url="https://app.rainyun.com/account/reward/earn", logged_in=True, already_done=False, points="12,345 分  提现¥", complete_on_claim=True, captcha_mode="tcaptcha"):
         self.current_url = initial_url
         self.logged_in = logged_in
         self.already_done = already_done
         self.points_text = points
         self.complete_on_claim = complete_on_claim
+        self.captcha_mode = captcha_mode
         self.modal_open = False
         self.claimed_reward = None
         self.captcha_visible = False
@@ -176,6 +177,10 @@ class FakeRainyunDriver:
         self.on_advance = None
         self.quit_called = False
         self.service = types.SimpleNamespace(process=None)
+        self.cap_token = None
+        self.cap_solve_called = False
+        self.cap_ticks_until_token = 2
+        self.cap_hide_ticks = 0
 
         badge_text = "已完成" if already_done else "去签到"
         self.daily_btn = FakeElement(
@@ -230,6 +235,17 @@ class FakeRainyunDriver:
             size={"width": 300, "height": 300},
             displayed=False,
         )
+        self.cap_dialog = FakeElement(
+            tag="div",
+            attrs={"class": "modal-dialog cap-captcha-dialog"},
+            displayed=False,
+        )
+        self.cap_widget = FakeElement(
+            tag="cap-widget",
+            attrs={"class": "cap-widget"},
+            displayed=False,
+            size={"width": 260, "height": 58},
+        )
         self.confirm_modal_btn = FakeElement(
             tag="button",
             attrs={"class": "btn btn-primary"},
@@ -268,20 +284,37 @@ class FakeRainyunDriver:
 
     def _claim(self, reward_id):
         self.claimed_reward = reward_id
-        self.captcha_visible = True
-        self.captcha_iframe._displayed = True
+        if self.captcha_mode == "cap":
+            self.cap_token = None
+            self.cap_solve_called = False
+            self.cap_ticks_until_token = 2
+            self.cap_hide_ticks = 0
+            self.cap_dialog._displayed = True
+            self.cap_widget._displayed = True
+        else:
+            self.captcha_visible = True
+            self.captcha_iframe._displayed = True
+
+    def _mark_complete(self):
+        self.already_done = True
+        self.daily_btn.text = "每日签到 已完成 积分或抽奖券"
+        self.modal_title.text = "今日已签到"
+        label = "500 积分" if self.claimed_reward == "point" else "抽奖券 × 1"
+        self.modal_status.text = f"已领取 {label}，明天再来"
+        if self.claimed_reward == "point":
+            self.points_h3.text = "12,845 分  提现¥"
 
     def finish_captcha(self):
         self.captcha_visible = False
         self.captcha_iframe._displayed = False
         if self.complete_on_claim:
-            self.already_done = True
-            self.daily_btn.text = "每日签到 已完成 积分或抽奖券"
-            self.modal_title.text = "今日已签到"
-            label = "500 积分" if self.claimed_reward == "point" else "抽奖券 × 1"
-            self.modal_status.text = f"已领取 {label}，明天再来"
-            if self.claimed_reward == "point":
-                self.points_h3.text = "12,845 分  提现¥"
+            self._mark_complete()
+
+    def finish_cap(self):
+        self.cap_token = "cap-token"
+        self.cap_hide_ticks = 1
+        if self.complete_on_claim:
+            self._mark_complete()
 
     def _dismiss_announcement(self):
         self.announcement_modal = False
@@ -293,6 +326,15 @@ class FakeRainyunDriver:
 
     def advance(self):
         self.steps += 1
+        if self.cap_widget.is_displayed() and self.cap_solve_called and not self.cap_token:
+            self.cap_ticks_until_token -= 1
+            if self.cap_ticks_until_token <= 0:
+                self.finish_cap()
+        elif self.cap_widget.is_displayed() and self.cap_token and self.cap_hide_ticks > 0:
+            self.cap_hide_ticks -= 1
+            if self.cap_hide_ticks <= 0:
+                self.cap_dialog._displayed = False
+                self.cap_widget._displayed = False
         if self.on_advance:
             self.on_advance(self)
 
@@ -313,6 +355,18 @@ class FakeRainyunDriver:
         return None
 
     def execute_script(self, script, *args):
+        if "querySelector('.cap-captcha-dialog')" in script:
+            if self.cap_widget.is_displayed():
+                state = "idle"
+                if self.cap_token:
+                    state = "done"
+                elif self.cap_solve_called:
+                    state = "verifying"
+                return {"present": True, "token": self.cap_token, "state": state}
+            return {"present": False, "token": None, "state": None}
+        if "typeof host.solve" in script:
+            self.cap_solve_called = True
+            return True
         if "arguments[0].click()" in script and args:
             el = args[0]
             el.clicked += 1
@@ -342,6 +396,10 @@ class FakeRainyunDriver:
             return [self.daily_btn]
         if selector == ".daily-check-in":
             return [self.modal_container] if self.modal_container.is_displayed() else []
+        if selector == ".cap-captcha-dialog" or "modal-dialog.cap-captcha-dialog" in selector:
+            return [self.cap_dialog] if self.cap_dialog.is_displayed() else []
+        if "cap-widget" in selector:
+            return [self.cap_widget] if self.cap_widget.is_displayed() else []
         if selector == ".daily-check-in__title":
             return [self.modal_title] if self.modal_title.is_displayed() else []
         if selector == ".daily-check-in__status":
@@ -445,6 +503,28 @@ class RainyunFixTests(unittest.TestCase):
         self.assertEqual(driver.claimed_reward, "ticket")
         self.assertEqual(driver.ticket_btn.clicked, 1)
         self.assertEqual(driver.point_btn.clicked, 0)
+
+    def test_perform_daily_checkin_solves_cap_widget(self):
+        driver = FakeRainyunDriver(already_done=False, captcha_mode="cap")
+        wait = FakeWebDriverWait(driver, 5)
+        logger_adapter = mock.MagicMock()
+
+        with mock.patch.object(rainyun, "process_captcha") as mock_tcaptcha:
+            with mock.patch("time.sleep", lambda *_: None):
+                outcome = rainyun.perform_daily_checkin(driver, wait, 5, logger_adapter)
+
+        self.assertEqual(outcome, "claimed")
+        self.assertEqual(driver.claimed_reward, "point")
+        self.assertTrue(driver.cap_solve_called)
+        self.assertEqual(driver.cap_token, "cap-token")
+        self.assertFalse(mock_tcaptcha.called)
+
+    def test_is_checkin_completed_accepts_claimed_status_text(self):
+        driver = FakeRainyunDriver(already_done=False)
+        driver._open_modal()
+        driver.modal_title.text = "选择今日奖励"
+        driver.modal_status.text = "已领取 500 积分，明天再来"
+        self.assertTrue(rainyun._is_checkin_completed(driver))
 
     def test_perform_daily_checkin_skips_when_already_done(self):
         driver = FakeRainyunDriver(already_done=True)
